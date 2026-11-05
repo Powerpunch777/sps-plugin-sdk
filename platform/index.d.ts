@@ -56,6 +56,46 @@ export interface SpsAgentSessionExecutionPolicy {
   readonly mode: "plugin-tools-only-v1";
   readonly toolNames: readonly string[];
 }
+/** Host-validated references, not authority supplied by the caller. Omitted references stay omitted. */
+export interface SpsAgentSessionContext {
+  projectId?: string;
+  projectWorkspaceId?: string;
+  issueId?: string;
+}
+/**
+ * Versioned Host list observations, not execution authorization. A valid context
+ * observes related references at Host read time, not access or dispatch readiness.
+ */
+export type SpsAgentSessionListObservationV1 = {
+  observationVersion: 1;
+  sessionId: string;
+  agentId: string;
+  companyId: string;
+  /** Exact Host value when present; no active default or closedAt inference. */
+  status: string;
+  taskKey: string;
+  closedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  lastRunId: string | null;
+  lastError: string | null;
+  contextState: "valid" | "unknown";
+  /** Ignore project scope unless observationVersion is 1 and contextState is valid. */
+  context?: { projectId: string; projectWorkspaceId?: string; issueId?: string };
+  /** Current managed binding observation, never Agent execution permission. */
+  managedAgentOwnership: "owned" | "not_owned" | "unknown";
+};
+/**
+ * Older Hosts may omit fields; absence is UNKNOWN, never active, owned or a
+ * current project. Unversioned status/context is not current lifecycle/scope
+ * proof. lastRunId and a Plugin-namespaced taskKey do not establish authority.
+ */
+export type SpsAgentSessionListItem = SpsAgentSessionListObservationV1
+  | (Partial<Omit<SpsAgentSessionListObservationV1, "observationVersion" | "sessionId" | "context">> & {
+    sessionId: string;
+    observationVersion?: never;
+    context?: { projectId?: string; projectWorkspaceId?: string; issueId?: string };
+  } & Record<string, JsonValue>);
 export interface SpsAgentSessionPolicySupport {
   readonly schemaVersion: 1;
   readonly modes: readonly "plugin-tools-only-v1"[];
@@ -91,8 +131,9 @@ export interface SpsAgentSessionClient {
   describeExecution(agentId: string, companyId: string): Promise<SpsAgentExecutionDescriptor>;
   sessions: {
     create(agentId: string, companyId: string, options?: { taskKey?: string; reason?: string }): Promise<{ sessionId: string }>;
-    ensure(agentId: string, companyId: string, options: { taskKey: string; expectedSessionId?: string }): Promise<{ sessionId: string; created: boolean }>;
-    list(agentId: string, companyId: string): Promise<Array<Record<string, JsonValue>>>;
+    ensure(agentId: string, companyId: string, options: { taskKey: string; expectedSessionId?: string; context?: SpsAgentSessionContext }): Promise<{ sessionId: string; created: boolean }>;
+    /** Host values pass through unchanged; missing observations remain UNKNOWN. */
+    list(agentId: string, companyId: string): Promise<SpsAgentSessionListItem[]>;
     describePolicySupport?(sessionId: string, companyId: string): Promise<SpsAgentSessionPolicySupport>;
     sendMessage(sessionId: string, companyId: string, options: { prompt: string; reason?: string; requestId?: string; executionPolicy?: SpsAgentSessionExecutionPolicy; onEvent?: (event: Record<string, JsonValue>) => void }): Promise<{ runId: string }>;
     getRequest(sessionId: string, companyId: string, requestId: string): Promise<null | {

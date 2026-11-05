@@ -574,6 +574,217 @@ test("Agent session ensure is denied without the reused create capability", asyn
   await worker.closed;
 });
 
+test("Agent session ensure snapshots and forwards context exactly without inferring references", async () => {
+  const original = { projectId: "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA", projectWorkspaceId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    issueId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc" };
+  const expectedContext = { ...original };
+  const { input, lines, worker } = createHarness(defineSpsPlugin({ platform: defineSpsPlatformContract({
+    capabilities: ["agent.sessions.create"],
+    actions: [{ key: "ensure-context", handler: async (_params, context) => {
+      const pending = context.agents.sessions.ensure("agent-1", "company-1", { taskKey: "plugin:demo:session:context", context: original });
+      original.projectId = "mutated-after-call";
+      return pending;
+    } }],
+  }) }));
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) + "\n");
+  await eventually(() => lines.length === 1);
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "performAction",
+    paperclipInvocation: { id: "inv-context", scope: { companyId: "company-1" } },
+    params: { key: "ensure-context", companyId: "company-1", params: {}, actorContext: { type: "user", companyId: "company-1" } } }) + "\n");
+  await eventually(() => lines.length === 2);
+  assert.deepEqual(lines[1], { jsonrpc: "2.0", id: "sps-1", method: "agents.sessions.ensure",
+    params: { agentId: "agent-1", companyId: "company-1", taskKey: "plugin:demo:session:context", context: expectedContext },
+    paperclipInvocationId: "inv-context" });
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: "sps-1", result: { sessionId: "stored-session", created: false } }) + "\n");
+  await eventually(() => lines.length === 3);
+  assert.deepEqual(lines[2].result, { sessionId: "stored-session", created: false });
+  input.end(); await worker.closed;
+});
+
+test("Agent session ensure rejects malformed context and never reads a caller getter", async () => {
+  let getterReads = 0;
+  const accessor = Object.defineProperty({}, "projectId", { enumerable: true, get() { getterReads++; return "forged"; } });
+  const badContexts = [null, [], { companyId: "company-1" }, { role: "admin" }, { projectId: true }, { issueId: "not-a-uuid" }, accessor];
+  const { input, lines, worker } = createHarness(defineSpsPlugin({ platform: defineSpsPlatformContract({
+    capabilities: ["agent.sessions.create"],
+    actions: [{ key: "invalid-context", handler: async (_params, context) => {
+      const errors = [];
+      for (const value of badContexts) {
+        try { await context.agents.sessions.ensure("agent-1", "company-1", { taskKey: "stable", context: value }); }
+        catch (error) { errors.push(error.message); }
+      }
+      return errors;
+    } }],
+  }) }));
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) + "\n");
+  await eventually(() => lines.length === 1);
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "performAction", params: { key: "invalid-context", companyId: "company-1",
+    params: {}, actorContext: { type: "user", companyId: "company-1" } } }) + "\n");
+  await eventually(() => lines.length === 2);
+  assert.equal(lines[1].result.length, badContexts.length);
+  assert.equal(getterReads, 0);
+  assert.equal(lines.some(line => line.method?.startsWith("agents.sessions.")), false);
+  input.end(); await worker.closed;
+});
+
+test("Agent ensure/list reject missing capability and cross-tenant authority before Host calls", async () => {
+  const cases = [
+    { capabilities: [], method: "ensure", companyId: "company-1", expected: /agent\.sessions\.create/ },
+    { capabilities: [], method: "list", companyId: "company-1", expected: /agent\.sessions\.list/ },
+    { capabilities: ["agent.sessions.create"], method: "ensure", companyId: "company-2", expected: /authenticated invocation company/ },
+    { capabilities: ["agent.sessions.list"], method: "list", companyId: "company-2", expected: /authenticated invocation company/ },
+    { capabilities: ["agent.sessions.create"], method: "ensure", companyId: "company-1", invocationCompanyId: "company-2", expected: /authenticated invocation company/ },
+  ];
+  for (const scenario of cases) {
+    const { input, lines, worker } = createHarness(defineSpsPlugin({ platform: defineSpsPlatformContract({
+      capabilities: scenario.capabilities,
+      actions: [{ key: "scope", handler: (_params, context) => scenario.method === "ensure"
+        ? context.agents.sessions.ensure("agent-1", scenario.companyId, { taskKey: "stable" })
+        : context.agents.sessions.list("agent-1", scenario.companyId) }],
+    }) }));
+    input.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) + "\n");
+    await eventually(() => lines.length === 1);
+    input.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "performAction",
+      paperclipInvocation: { id: "inv-scope", scope: { companyId: scenario.invocationCompanyId ?? "company-1" } },
+      params: { key: "scope", companyId: "company-1", params: {}, actorContext: { type: "user", companyId: "company-1" } } }) + "\n");
+    await eventually(() => lines.length === 2);
+    assert.match(lines[1].error.message, scenario.expected);
+    assert.equal(lines.some(line => line.method?.startsWith("agents.sessions.")), false);
+    input.end(); await worker.closed;
+  }
+});
+
+test("Agent ensure/list cannot escape an invocation through a retained client", async () => {
+  let retained;
+  const { input, lines, worker } = createHarness(defineSpsPlugin({ platform: defineSpsPlatformContract({
+    capabilities: ["agent.sessions.create", "agent.sessions.list"],
+    actions: [{ key: "retain", handler: (_params, context) => { retained = context.agents.sessions; return {}; } }],
+  }) }));
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) + "\n");
+  await eventually(() => lines.length === 1);
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "performAction", params: { key: "retain", companyId: "company-1",
+    params: {}, actorContext: { type: "user", companyId: "company-1" } } }) + "\n");
+  await eventually(() => lines.length === 2);
+  await assert.rejects(retained.ensure("agent-1", "company-1", { taskKey: "stable" }), /authenticated invocation company/);
+  await assert.rejects(retained.list("agent-1", "company-1"), /authenticated invocation company/);
+  assert.equal(lines.length, 2);
+  input.end(); await worker.closed;
+});
+
+test("Agent session list preserves Host closed and missing observations without synthesizing active/project fields", async () => {
+  const observed = [{ sessionId: "closed-session", status: "closed", closedAt: "2026-11-05T00:00:00Z", context: {}, lastRunId: null },
+    { sessionId: "legacy-missing-fields", lastError: null }];
+  const { input, lines, worker } = createHarness(defineSpsPlugin({ platform: defineSpsPlatformContract({
+    capabilities: ["agent.sessions.list"], actions: [{ key: "list", handler: (_params, context) => context.agents.sessions.list("agent-1", "company-1") }],
+  }) }));
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) + "\n");
+  await eventually(() => lines.length === 1);
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "performAction", params: { key: "list", companyId: "company-1",
+    params: {}, actorContext: { type: "user", companyId: "company-1" } } }) + "\n");
+  await eventually(() => lines.length === 2);
+  assert.deepEqual(lines[1].params, { agentId: "agent-1", companyId: "company-1" });
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: lines[1].id, result: observed }) + "\n");
+  await eventually(() => lines.length === 3);
+  assert.deepEqual(lines[2].result, observed);
+  assert.equal(Object.hasOwn(lines[2].result[1], "status"), false);
+  assert.equal(Object.hasOwn(lines[2].result[1], "context"), false);
+  input.end(); await worker.closed;
+});
+
+test("Agent session list preserves the versioned Host DTO, stored lifecycle and current-reference observations exactly", async () => {
+  const current = {
+    observationVersion: 1, sessionId: "current-session", agentId: "agent-1", companyId: "company-1",
+    status: "paused", taskKey: "plugin:demo:session:current", closedAt: null,
+    createdAt: "2026-11-05T00:00:00.000Z", updatedAt: "2026-11-05T00:01:00.000Z",
+    lastRunId: "older-run", lastError: null, contextState: "valid",
+    context: { projectId: "11111111-1111-4111-8111-111111111111",
+      projectWorkspaceId: "22222222-2222-4222-8222-222222222222", issueId: "33333333-3333-4333-8333-333333333333" },
+    managedAgentOwnership: "owned",
+  };
+  const observed = [current, { ...current, sessionId: "closed-session", status: "closed",
+    closedAt: "2026-11-05T00:02:00.000Z", contextState: "unknown", context: undefined, managedAgentOwnership: "not_owned" },
+  { ...current, sessionId: "unknown-session", status: "unknown", contextState: "unknown", context: undefined,
+    managedAgentOwnership: "unknown", lastError: "stored error" }];
+  const wire = JSON.parse(JSON.stringify(observed));
+  const { input, lines, worker } = createHarness(defineSpsPlugin({ platform: defineSpsPlatformContract({
+    capabilities: ["agent.sessions.list"], actions: [{ key: "list-observations", handler: (_params, context) => context.agents.sessions.list("agent-1", "company-1") }],
+  }) }));
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) + "\n");
+  await eventually(() => lines.length === 1);
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "performAction", params: { key: "list-observations", companyId: "company-1",
+    params: {}, actorContext: { type: "user", companyId: "company-1" } } }) + "\n");
+  await eventually(() => lines.length === 2);
+  assert.deepEqual(lines[1].params, { agentId: "agent-1", companyId: "company-1" });
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: lines[1].id, result: wire }) + "\n");
+  await eventually(() => lines.length === 3);
+  assert.deepEqual(lines[2].result, wire);
+  assert.equal(Object.hasOwn(lines[2].result[1], "context"), false);
+  assert.equal(Object.hasOwn(lines[2].result[2], "context"), false);
+  assert.equal(Object.hasOwn(lines[2].result[0], "executionSupported"), false);
+  input.end(); await worker.closed;
+});
+
+test("Agent session list never upgrades legacy lifecycle/context or lastRunId into versioned authority", async () => {
+  const observed = [{ sessionId: "legacy-active", status: "active", context: { projectId: "stale-project" }, lastRunId: "old-run" },
+    { sessionId: "missing-evidence" }, { sessionId: "unknown-context", observationVersion: 1, status: "closed",
+      closedAt: null, contextState: "unknown", managedAgentOwnership: "unknown", lastRunId: "last-run-is-not-scope" }];
+  const { input, lines, worker } = createHarness(defineSpsPlugin({ platform: defineSpsPlatformContract({
+    capabilities: ["agent.sessions.list"], actions: [{ key: "legacy-list", handler: (_params, context) => context.agents.sessions.list("agent-1", "company-1") }],
+  }) }));
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) + "\n");
+  await eventually(() => lines.length === 1);
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "performAction", params: { key: "legacy-list", companyId: "company-1",
+    params: {}, actorContext: { type: "user", companyId: "company-1" } } }) + "\n");
+  await eventually(() => lines.length === 2);
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: lines[1].id, result: observed }) + "\n");
+  await eventually(() => lines.length === 3);
+  assert.deepEqual(lines[2].result, observed);
+  for (const field of ["observationVersion", "contextState", "managedAgentOwnership"]) {
+    assert.equal(Object.hasOwn(lines[2].result[0], field), false);
+  }
+  for (const field of ["status", "context", "contextState", "managedAgentOwnership", "taskKey", "closedAt"]) {
+    assert.equal(Object.hasOwn(lines[2].result[1], field), false);
+  }
+  assert.equal(lines[2].result[2].closedAt, null);
+  assert.equal(Object.hasOwn(lines[2].result[2], "context"), false);
+  input.end(); await worker.closed;
+});
+
+test("Agent session list propagates unsupported Host errors without creating, ensuring or retrying", async () => {
+  const { input, lines, worker } = createHarness(defineSpsPlugin({ platform: defineSpsPlatformContract({
+    capabilities: ["agent.sessions.list"], actions: [{ key: "unsupported-list", handler: (_params, context) => context.agents.sessions.list("agent-1", "company-1") }],
+  }) }));
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) + "\n");
+  await eventually(() => lines.length === 1);
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "performAction", params: { key: "unsupported-list", companyId: "company-1",
+    params: {}, actorContext: { type: "user", companyId: "company-1" } } }) + "\n");
+  await eventually(() => lines.length === 2);
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: lines[1].id, error: { code: -32601, message: "List observation not supported by this Host" } }) + "\n");
+  await eventually(() => lines.length === 3);
+  assert.deepEqual(lines[2].error, { code: -32601, message: "List observation not supported by this Host" });
+  assert.deepEqual(lines.filter(line => line.method?.startsWith("agents.sessions.")).map(line => line.method), ["agents.sessions.list"]);
+  input.end(); await worker.closed;
+});
+
+test("Agent ensure keeps closed/missing Host errors without creating or listing a replacement", async () => {
+  for (const message of ["Session is closed; explicit review is required", "Expected session is no longer available"]) {
+    const { input, lines, worker } = createHarness(defineSpsPlugin({ platform: defineSpsPlatformContract({
+      capabilities: ["agent.sessions.create"], actions: [{ key: "ensure", handler: (_params, context) => context.agents.sessions.ensure("agent-1", "company-1", {
+        taskKey: "stable", expectedSessionId: "77777777-7777-4777-8777-777777777777" }) }],
+    }) }));
+    input.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) + "\n");
+    await eventually(() => lines.length === 1);
+    input.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "performAction", params: { key: "ensure", companyId: "company-1", params: {},
+      actorContext: { type: "user", companyId: "company-1" } } }) + "\n");
+    await eventually(() => lines.length === 2);
+    input.write(JSON.stringify({ jsonrpc: "2.0", id: lines[1].id, error: { code: 409, message } }) + "\n");
+    await eventually(() => lines.length === 3);
+    assert.deepEqual(lines[2].error, { code: -32602, message });
+    assert.deepEqual(lines.filter(line => line.method?.startsWith("agents.sessions.")).map(line => line.method), ["agents.sessions.ensure"]);
+    input.end(); await worker.closed;
+  }
+});
+
 test("model request RPCs use exact payloads and the declared operation-specific capabilities", async () => {
   const companyId = "11111111-1111-4111-8111-111111111111";
   const connectionId = "22222222-2222-4222-8222-222222222222";

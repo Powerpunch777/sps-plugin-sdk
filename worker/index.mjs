@@ -400,14 +400,26 @@ export function runSpsWorker(plugin, options = {}) {
       sessions: Object.freeze({
         create(agentId, companyId, options = {}) { return agentRequest("agents.sessions.create", { ...options, agentId, companyId }); },
         ensure(agentId, companyId, options) {
-          return agentRequest("agents.sessions.ensure", {
-            taskKey: options?.taskKey,
-            ...(options?.expectedSessionId === undefined ? {} : { expectedSessionId: options.expectedSessionId }),
-            agentId,
-            companyId,
-          });
+          try {
+            const input = optionalPlainDataRecord(options ?? {}, "agent session ensure options", ["taskKey", "expectedSessionId", "context"]);
+            let context;
+            if (input.context !== undefined) {
+              const references = optionalPlainDataRecord(input.context, "agent session context", ["projectId", "projectWorkspaceId", "issueId"]);
+              if (Object.values(references).some(value => typeof value !== "string" || !SESSION_REQUEST_ID_RE.test(value))) {
+                throw new TypeError("Agent session context must contain only supported UUID references.");
+              }
+              context = snapshotJsonValue(references, "agent session context", { nodes: 0 });
+            }
+            return agentRequest("agents.sessions.ensure", {
+              taskKey: input.taskKey,
+              ...(input.expectedSessionId === undefined ? {} : { expectedSessionId: input.expectedSessionId }),
+              ...(context === undefined ? {} : { context }),
+              agentId,
+              companyId,
+            }, true);
+          } catch (cause) { return Promise.reject(cause); }
         },
-        list(agentId, companyId) { return agentRequest("agents.sessions.list", { agentId, companyId }); },
+        list(agentId, companyId) { return agentRequest("agents.sessions.list", { agentId, companyId }, true); },
         describePolicySupport(sessionId, companyId) {
           let params;
           try {
