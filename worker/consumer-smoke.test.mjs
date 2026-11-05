@@ -5,9 +5,67 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const sdkRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+async function bounded(promise, milliseconds) {
+  let timer;
+  try { return await Promise.race([promise, new Promise((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error("Owned smoke process did not close within its bound")), milliseconds);
+  })]); } finally { clearTimeout(timer); }
+}
+
+for (const mode of ["default", "custom-success", "custom-failure", "eof", "unrelated-resource"]) {
+  test(`Worker graceful stdio smoke: ${mode}`, { timeout: 10_000 }, async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "sps-worker-close-"));
+    let child, closed = false;
+    let closure;
+    try {
+      const moduleUrl = pathToFileURL(path.join(sdkRoot, "worker/index.mjs")).href;
+      await fs.writeFile(path.join(root, "worker.mjs"), [
+        `import { defineSpsPlugin, runSpsWorker } from ${JSON.stringify(moduleUrl)};`,
+        mode === "unrelated-resource" ? "setInterval(() => {}, 1000);" : "",
+        "const worker = runSpsWorker(defineSpsPlugin({",
+        mode === "custom-success" ? "shutdown() { return { stopped: true }; }," : "",
+        mode === "custom-failure" ? "shutdown() { throw new Error('fixture failure'); }," : "",
+        "}));",
+        "worker.closed.then(() => process.stderr.write('WORKER_CLOSED\\n'));",
+      ].join("\n"));
+      child = spawn(process.execPath, ["worker.mjs"], { cwd: root, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+      closure = new Promise(resolve => child.once("close", (code, signal) => { closed = true; resolve({ code, signal }); }));
+      let stdout = "", stderr = "";
+      child.stdout.on("data", chunk => { stdout += chunk; });
+      child.stderr.on("data", chunk => { stderr += chunk; });
+      const until = async predicate => {
+        for (let index = 0; index < 200; index++) {
+          if (predicate()) return;
+          await new Promise(resolve => setTimeout(resolve, 5));
+        }
+        throw new Error("Owned smoke lifecycle observation timed out");
+      };
+      const messages = () => stdout.trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
+      child.stdin.write('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n');
+      await until(() => messages().length === 1);
+      if (mode === "eof") child.stdin.end();
+      else child.stdin.write('{"jsonrpc":"2.0","id":2,"method":"shutdown"}\n');
+      await until(() => stderr.includes("WORKER_CLOSED"));
+      if (mode !== "eof") {
+        const final = messages().find(message => message.id === 2);
+        assert.ok(final);
+        if (mode === "custom-failure") assert.equal(final.error.code, -32000);
+        else assert.deepEqual(final.result, mode === "custom-success" ? { stopped: true } : null);
+      }
+      if (mode === "unrelated-resource") {
+        await new Promise(resolve => setTimeout(resolve, 100));
+        assert.equal(closed, false, "The Worker must not retire unrelated plugin timers");
+      } else assert.deepEqual(await bounded(closure, 2000), { code: 0, signal: null });
+    } finally {
+      if (child && !closed) { child.kill("SIGTERM"); await bounded(closure, 2000); }
+      if (!child || closed) await fs.rm(root, { recursive: true, force: false });
+    }
+  });
+}
 
 async function run(command, args, cwd) {
   const npmCli = process.env.npm_execpath ?? path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");

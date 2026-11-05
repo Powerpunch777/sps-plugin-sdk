@@ -221,6 +221,7 @@ export function runSpsWorker(plugin, options = {}) {
   const definition = normalizePlugin(plugin);
   const input = options.input ?? process.stdin;
   const output = options.output ?? process.stdout;
+  const ownsDefaultInput = options.input == null;
   const logger = options.logger ?? ((message) => process.stderr.write(`${message}\n`));
   if (!input || typeof input.on !== "function") throw new TypeError("SPS Worker input must be a readable stream.");
   if (!output || typeof output.write !== "function") throw new TypeError("SPS Worker output must be a writable stream.");
@@ -236,11 +237,35 @@ export function runSpsWorker(plugin, options = {}) {
   const controller = new AbortController();
   let resolveClosed;
   const closedPromise = new Promise((resolve) => { resolveClosed = resolve; });
+  let pendingWrites = 0;
+  let closeFinalized = false;
+  let writeFailed = false;
+
+  function finishClose() {
+    if (!closed || closeFinalized || pendingWrites !== 0) return;
+    closeFinalized = true;
+    input.removeListener?.("error", onInputError);
+    if (!writeFailed) output.removeListener?.("error", onOutputError);
+    // Closing readline only pauses a default pipe; it does not release its OS handle.
+    // The final response has drained before releasing our input, never a supplied stream.
+    if (ownsDefaultInput) input.destroy();
+    resolveClosed();
+  }
 
   function write(message) {
     if (closed) throw new Error("SPS Worker transport is closed.");
     if (!isJsonValue(message)) throw new TypeError("SPS Worker protocol messages must be JSON values.");
-    output.write(`${JSON.stringify(message)}\n`);
+    pendingWrites += 1;
+    let completed = false;
+    const complete = (cause) => {
+      if (completed) return;
+      completed = true;
+      pendingWrites -= 1;
+      if (cause) { writeFailed = true; close(toError(cause, "SPS Worker output stream failed.")); }
+      finishClose();
+    };
+    try { output.write(`${JSON.stringify(message)}\n`, complete); }
+    catch (cause) { complete(cause); throw cause; }
   }
 
   function close(reason = new Error("SPS Worker transport closed.")) {
@@ -251,8 +276,9 @@ export function runSpsWorker(plugin, options = {}) {
     pending.clear();
     sessionCallbacks.clear();
     reader.close();
+    reader.removeListener("line", handleLine);
     input.pause?.();
-    resolveClosed();
+    finishClose();
   }
 
   function callHost(operation, inputValue) {
@@ -886,8 +912,10 @@ export function runSpsWorker(plugin, options = {}) {
   const reader = createInterface({ input, crlfDelay: Infinity });
   reader.on("line", handleLine);
   reader.on("close", () => close(new Error("SPS Host input stream closed.")));
-  input.once?.("error", (cause) => close(toError(cause, "SPS Host input stream failed.")));
-  output.once?.("error", (cause) => close(toError(cause, "SPS Worker output stream failed.")));
+  function onInputError(cause) { close(toError(cause, "SPS Host input stream failed.")); }
+  function onOutputError(cause) { close(toError(cause, "SPS Worker output stream failed.")); }
+  input.once?.("error", onInputError);
+  output.once?.("error", onOutputError);
 
   return Object.freeze({
     spsTransport,

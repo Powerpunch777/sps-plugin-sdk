@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { PassThrough } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import test from "node:test";
 import { defineSpsPlugin, runSpsWorker } from "./index.mjs";
 import { defineSpsPlatformContract } from "../platform/index.mjs";
@@ -1287,6 +1287,81 @@ test("input stream closure rejects a pending Runtime request without leaving Wor
   input.end();
   assert.match(await rejected, /input stream closed/);
   await worker.closed;
+});
+
+test("Worker graceful close drains the final response and never destroys caller-owned streams", async () => {
+  const input = new PassThrough();
+  const messages = [], callbacks = [];
+  const output = new Writable({ write(chunk, _encoding, callback) {
+    messages.push(JSON.parse(String(chunk))); callbacks.push(callback);
+  } });
+  const worker = runSpsWorker(defineSpsPlugin({}), { input, output });
+  let closed = false;
+  worker.closed.then(() => { closed = true; });
+  input.write('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n');
+  await eventually(() => callbacks.length === 1);
+  callbacks.shift()();
+  input.write('{"jsonrpc":"2.0","id":2,"method":"shutdown"}\n');
+  await eventually(() => callbacks.length === 1 && worker.signal.aborted);
+  assert.deepEqual(messages[1], { jsonrpc: "2.0", id: 2, result: null });
+  assert.equal(closed, false);
+  assert.equal(input.destroyed, false);
+  assert.equal(output.destroyed, false);
+  assert.equal(output.writableEnded, false);
+  callbacks.shift()();
+  await worker.closed;
+  worker.shutdown(); worker.shutdown();
+  assert.equal(input.destroyed, false);
+  assert.equal(output.destroyed, false);
+  assert.equal(input.listenerCount("error"), 0);
+  assert.equal(output.listenerCount("error"), 0);
+  input.destroy(); output.destroy();
+});
+
+test("Worker graceful close preserves custom shutdown success and failure responses", async () => {
+  for (const fails of [false, true]) {
+    const { input, lines, worker } = createHarness(defineSpsPlugin({ shutdown() {
+      if (fails) throw new Error("fixture shutdown failure");
+      return { stopped: true };
+    } }));
+    input.write('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n');
+    await eventually(() => lines.length === 1);
+    input.write('{"jsonrpc":"2.0","id":2,"method":"shutdown"}\n');
+    await worker.closed;
+    assert.deepEqual(lines[1], fails
+      ? { jsonrpc: "2.0", id: 2, error: { code: -32000, message: "fixture shutdown failure" } }
+      : { jsonrpc: "2.0", id: 2, result: { stopped: true } });
+    assert.equal(input.destroyed, false);
+    input.destroy();
+  }
+});
+
+test("Worker graceful close handles native output write failure without hanging or duplicating rejection", async () => {
+  const input = new PassThrough();
+  const output = new Writable({ write(_chunk, _encoding, callback) { callback(new Error("fixture write failure")); } });
+  const worker = runSpsWorker(defineSpsPlugin({}), { input, output, logger() {} });
+  input.write('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n');
+  await worker.closed;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(worker.signal.aborted, true);
+  assert.equal(input.destroyed, false);
+  await assert.rejects(worker.spsTransport.request("sps.runtimes.list", { companyId: "c" }), /closed/);
+  input.destroy();
+});
+
+test("Worker graceful close rejects pending calls exactly once and denies a retained client", async () => {
+  const { input, worker } = createHarness(defineSpsPlugin({}));
+  let rejections = 0;
+  const pending = worker.spsTransport.request("sps.runtimes.list", { companyId: "c" }).catch(error => {
+    rejections++; return error;
+  });
+  worker.shutdown(new Error("fixture close")); worker.shutdown();
+  assert.match((await pending).message, /fixture close/);
+  await worker.closed;
+  assert.equal(rejections, 1);
+  await assert.rejects(worker.spsTransport.request("sps.runtimes.list", { companyId: "c" }), /closed/);
+  assert.equal(input.destroyed, false);
+  input.destroy();
 });
 
 test("state.compareAndSet forwards bounded company-scoped JSON once and enforces its result and capabilities", async () => {
