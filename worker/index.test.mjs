@@ -69,6 +69,32 @@ test("Agent execution descriptors use the exact read-only RPC and authenticated 
   await worker.closed;
 });
 
+test("event job context forwards only the bounded sanitized event contract", async () => {
+  const received = [];
+  const platform = defineSpsPlatformContract({ jobs: [{ jobKey: "consume", handler: job => received.push(job) }] });
+  const { input, lines, worker } = createHarness(defineSpsPlugin({ platform }));
+  input.write('{"jsonrpc":"2.0","id":1,"method":"initialize"}\n');
+  await eventually(() => lines.length === 1);
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "runJob", params: { job: {
+    jobKey: "consume", runId: "run-1", trigger: "event", scheduledAt: "2026-11-07T00:00:00.000Z",
+    companyId: "company-1", eventId: "internal-event-id",
+    event: { eventType: "sps.protected-test.terminal", payload: { status: "completed", runId: "qa-1" } },
+  } } }) + "\n");
+  await eventually(() => lines.length === 2);
+  assert.deepEqual(JSON.parse(JSON.stringify(received)), [{ jobKey: "consume", runId: "run-1", trigger: "event",
+    scheduledAt: "2026-11-07T00:00:00.000Z", companyId: "company-1",
+    event: { eventType: "sps.protected-test.terminal", payload: { status: "completed", runId: "qa-1" } } }]);
+  assert.deepEqual(lines[1], { jsonrpc: "2.0", id: 2, result: 1 });
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 3, method: "runJob", params: { job: {
+    jobKey: "consume", runId: "run-2", trigger: "event",
+    event: { eventType: "sps.final-packet.ready", payload: {}, secret: "must-not-pass" },
+  } } }) + "\n");
+  await eventually(() => lines.length === 3);
+  assert.ok(lines[2].error);
+  assert.equal(received.length, 1);
+  input.end();
+  await worker.closed;
+});
 test("Agent execution descriptor denies missing capability and missing or cross-company scope before Host calls", async () => {
   const cases = [
     {

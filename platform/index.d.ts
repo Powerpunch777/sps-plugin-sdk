@@ -164,10 +164,12 @@ export interface ToolResult { content?: string; data?: JsonValue; error?: string
 export interface PluginJobContext {
   jobKey: string;
   runId: string;
-  trigger: "schedule" | "manual" | "retry";
+  trigger: "schedule" | "manual" | "retry" | "event";
   scheduledAt: string;
   /** Absent for Host-scoped jobs. */
   companyId?: string;
+  /** Present only for a persisted Workspace event job; payload is Host-sanitized. */
+  event?: { eventType: string; payload: JsonValue };
 }
 export interface SpsPlatformEvent { eventId: string; eventType: string; occurredAt: string; actorId?: string; actorType?: "user" | "agent" | "system" | "plugin"; entityId?: string; entityType?: string; companyId: string; payload: JsonValue; }
 export interface EventFilter { projectId?: string; companyId?: string; agentId?: string; [key: string]: JsonValue | undefined; }

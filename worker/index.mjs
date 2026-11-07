@@ -42,6 +42,7 @@ const MODEL_INPUT_MAX_BYTES = 65_536;
 const STATE_COMPARE_AND_SET_MAX_BYTES = 262_144;
 const STATE_COMPARE_AND_SET_MAX_DEPTH = 64;
 const STATE_COMPARE_AND_SET_MAX_NODES = 50_000;
+const WORKSPACE_JOB_EVENT_MAX_BYTES = 64 * 1024;
 
 function snapshotJsonValue(value, label, budget, depth = 0, ancestors = new Set()) {
   if (depth > STATE_COMPARE_AND_SET_MAX_DEPTH) throw new TypeError(`${label} exceeds the JSON depth limit of ${STATE_COMPARE_AND_SET_MAX_DEPTH}.`);
@@ -769,9 +770,31 @@ export function runSpsWorker(plugin, options = {}) {
       return null;
     }
     if (!isRecord(params) || !isRecord(params.job) || typeof params.job.jobKey !== "string" || !isJsonValue(params.job)) throw new TypeError("Invalid runJob params.");
+    const rawJob = optionalPlainDataRecord(params.job, "job context", ["jobKey", "runId", "trigger", "scheduledAt", "companyId", "eventId", "event"]);
+    const event = rawJob.event === undefined ? undefined : exactPlainDataRecord(rawJob.event, "job event", ["eventType", "payload"]);
+    if (event !== undefined && (rawJob.trigger !== "event" || typeof rawJob.eventId !== "string"
+      || !rawJob.eventId.trim() || rawJob.eventId.length > 256 || /[\u0000-\u001f\u007f]/u.test(rawJob.eventId)
+      || typeof event.eventType !== "string" || !event.eventType.trim() || event.eventType.length > 256
+      || /[\u0000-\u001f\u007f]/u.test(event.eventType) || !isJsonValue(event.payload)
+      || new TextEncoder().encode(JSON.stringify(event.payload)).byteLength > WORKSPACE_JOB_EVENT_MAX_BYTES)) {
+      throw new TypeError("Invalid runJob event context.");
+    }
+    const job = snapshotJsonValue({
+      jobKey: rawJob.jobKey,
+      ...(rawJob.runId === undefined ? {} : { runId: rawJob.runId }),
+      ...(rawJob.trigger === undefined ? {} : { trigger: rawJob.trigger }),
+      ...(rawJob.scheduledAt === undefined ? {} : { scheduledAt: rawJob.scheduledAt }),
+      ...(rawJob.companyId === undefined ? {} : { companyId: rawJob.companyId }),
+      ...(rawJob.event === undefined ? {} : { event: { eventType: event.eventType, payload: event.payload } }),
+    }, "job context", { nodes: 0 });
+    if (typeof job.runId !== "string" || job.trigger !== undefined && !["schedule", "manual", "retry", "event"].includes(job.trigger)
+      || job.scheduledAt !== undefined && typeof job.scheduledAt !== "string"
+      || job.companyId !== undefined && typeof job.companyId !== "string") {
+      throw new TypeError("Invalid runJob context fields.");
+    }
     const registration = definition.handlers.platform?.jobs.find((job) => job.jobKey === params.job.jobKey);
     if (!registration) throw Object.assign(new Error(`Unknown SPS Platform job: ${params.job.jobKey}.`), { code: -32601 });
-    return withAgentTenant(params.job.companyId, () => registration.handler(params.job, platform));
+    return withAgentTenant(job.companyId, () => registration.handler(job, platform));
   }
 
   async function handleHostRequest(message) {
