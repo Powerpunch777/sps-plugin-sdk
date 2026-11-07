@@ -103,6 +103,47 @@ test("event job context forwards only the bounded sanitized event contract", asy
   input.end();
   await worker.closed;
 });
+
+test("guarded Git ref CAS is Workspace-bound and Worker input cannot supply actor authority", async () => {
+  const { input, lines, worker } = createHarness(defineSpsPlugin({ platform: defineSpsPlatformContract({
+    capabilities: ["plugin.state.read", "plugin.state.write"],
+    actions: [
+      { key: "approve", handler: (_params, context) => context.state.guardedGitRefCompareAndSetV1({
+        scopeKind: "company", scopeId: "00000000-0000-4000-8000-000000000001", stateKey: "baseline",
+        sourceId: "00000000-0000-4000-8000-000000000002", folderKey: "source-root", branch: "main",
+        expectedCommit: "a".repeat(40), expectedTree: "b".repeat(40), expected: { exists: false }, value: { revision: 1 },
+        guards: [{ stateKey: "approval", expectedValue: { revision: 1 } }],
+      }) },
+      { key: "forged", handler: (_params, context) => context.state.guardedGitRefCompareAndSetV1({
+        scopeKind: "company", scopeId: "00000000-0000-4000-8000-000000000001", stateKey: "baseline",
+        sourceId: "00000000-0000-4000-8000-000000000002", folderKey: "source-root", branch: "main",
+        expectedCommit: "a".repeat(40), expectedTree: "b".repeat(40), expected: { exists: false }, value: { revision: 1 },
+        guards: [{ stateKey: "approval", expectedValue: { revision: 1 } }], userId: "attacker",
+      }) },
+    ],
+  }) }));
+  input.write('{"jsonrpc":"2.0","id":1,"method":"initialize"}\n');
+  await eventually(() => lines.length === 1);
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "performAction",
+    paperclipInvocation: { id: "invoke-1", scope: { companyId: "00000000-0000-4000-8000-000000000001" } },
+    params: { key: "approve", companyId: "00000000-0000-4000-8000-000000000001", params: {},
+      actorContext: { type: "user", userId: "user-1", companyId: "00000000-0000-4000-8000-000000000001" } } }) + "\n");
+  await eventually(() => lines.length === 2);
+  assert.equal(lines[1].method, "state.guardedGitRefCompareAndSetV1", JSON.stringify(lines[1]));
+  assert.equal(lines[1].params.companyId, "00000000-0000-4000-8000-000000000001");
+  assert.equal(Object.hasOwn(lines[1].params, "userId"), false);
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: lines[1].id, result: { status: "conflict", reason: "database-guard" } }) + "\n");
+  await eventually(() => lines.length === 3);
+  assert.deepEqual(lines[2].result, { status: "conflict", reason: "database-guard" });
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 3, method: "performAction",
+    paperclipInvocation: { id: "invoke-2", scope: { companyId: "00000000-0000-4000-8000-000000000001" } },
+    params: { key: "forged", companyId: "00000000-0000-4000-8000-000000000001", params: {},
+      actorContext: { type: "user", userId: "user-1", companyId: "00000000-0000-4000-8000-000000000001" } } }) + "\n");
+  await eventually(() => lines.length === 4);
+  assert.ok(lines[3].error);
+  input.end();
+  await worker.closed;
+});
 test("Agent execution descriptor denies missing capability and missing or cross-company scope before Host calls", async () => {
   const cases = [
     {

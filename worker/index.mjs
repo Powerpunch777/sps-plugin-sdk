@@ -27,7 +27,7 @@ const CONNECTIVITY_OPERATION_CAPABILITIES = Object.freeze({
   "sps.connectivity.current": "sps.connectivity.read",
 });
 const PLATFORM_HOST_OPERATIONS = new Set([
-  "state.get", "state.set", "state.compareAndSet", "state.delete", "events.emit", "events.subscribe",
+  "state.get", "state.set", "state.compareAndSet", "state.guardedGitRefCompareAndSetV1", "state.delete", "events.emit", "events.subscribe",
   "inbox.publish", "inbox.update", "inbox.withdraw",
   ...Object.keys(PLATFORM_AGENT_OPERATIONS),
 ]);
@@ -617,6 +617,80 @@ export function runSpsWorker(plugin, options = {}) {
         const result = exactPlainDataRecord(await callHost("state.compareAndSet", params), "state compareAndSet result", ["swapped"]);
         if (typeof result.swapped !== "boolean") throw new TypeError("SPS Host returned an invalid state compareAndSet result.");
         return { swapped: result.swapped };
+      },
+      async guardedGitRefCompareAndSetV1(inputValue) {
+        for (const capability of ["plugin.state.read", "plugin.state.write"]) {
+          if (!definition.handlers.platform?.capabilities.includes(capability)) {
+            throw new Error(`Undeclared SPS Platform capability: ${capability}.`);
+          }
+        }
+        if (lifecycleState !== "ready") throw new Error("SPS Platform state access requires an authenticated invocation company.");
+        const invocation = invocationStorage.getStore();
+        if (typeof invocation?.scope?.companyId !== "string") throw new Error("SPS Platform state access requires an authenticated invocation company.");
+        const invocationCompanyId = normalizeModelUuid(invocation.scope.companyId, "authenticated invocation company");
+        const tenant = agentTenantStorage.getStore();
+        const tenantCompanyId = typeof tenant?.companyId === "string" ? normalizeModelUuid(tenant.companyId, "invocation tenant company") : invocationCompanyId;
+        const tenantInvocationCompanyId = typeof tenant?.invocationCompanyId === "string"
+          ? normalizeModelUuid(tenant.invocationCompanyId, "authenticated invocation company") : invocationCompanyId;
+        const input = optionalPlainDataRecord(inputValue, "guarded Git ref CAS input", ["scopeKind", "scopeId", "namespace", "stateKey",
+          "sourceId", "folderKey", "branch", "expectedCommit", "expectedTree", "expected", "value", "guards"]);
+        if (input.scopeKind !== "company" || typeof input.scopeId !== "string"
+          || typeof input.stateKey !== "string" || input.stateKey.length < 1 || input.stateKey.length > 200
+          || input.namespace !== undefined && (typeof input.namespace !== "string" || input.namespace.length < 1 || input.namespace.length > 200)
+          || typeof input.sourceId !== "string" || typeof input.folderKey !== "string" || !/^[a-z0-9][a-z0-9._:-]{0,127}$/.test(input.folderKey)
+          || typeof input.branch !== "string" || input.branch.length < 1 || input.branch.length > 240
+          || typeof input.expectedCommit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(input.expectedCommit)
+          || typeof input.expectedTree !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(input.expectedTree)
+          || !Array.isArray(input.guards) || input.guards.length < 1 || input.guards.length > 64) {
+          throw new TypeError("Invalid guarded Git ref CAS input.");
+        }
+        const scopeId = normalizeModelUuid(input.scopeId, "state key scopeId");
+        const sourceId = normalizeModelUuid(input.sourceId, "Workspace Source id");
+        if (scopeId !== invocationCompanyId || tenantCompanyId !== invocationCompanyId || tenantInvocationCompanyId !== invocationCompanyId) {
+          throw new Error("SPS Platform state access must match the authenticated invocation company.");
+        }
+        const budget = { nodes: 0 };
+        const expected = optionalPlainDataRecord(input.expected, "state expected value", ["exists", "value"]);
+        let normalizedExpected;
+        if (expected.exists === false && Object.keys(expected).length === 1) normalizedExpected = { exists: false };
+        else if (expected.exists === true && Object.hasOwn(expected, "value")) {
+          normalizedExpected = { exists: true, value: snapshotJsonValue(expected.value, "state expected value", budget) };
+        } else throw new TypeError("state expected value must be { exists: false } or { exists: true, value }.");
+        const guards = input.guards.map((guard) => {
+          const selected = optionalPlainDataRecord(guard, "state guard", ["namespace", "stateKey", "expectedValue"]);
+          if (typeof selected.stateKey !== "string" || selected.stateKey.length < 1 || selected.stateKey.length > 200
+            || selected.namespace !== undefined && (typeof selected.namespace !== "string" || selected.namespace.length < 1 || selected.namespace.length > 200)
+            || !Object.hasOwn(selected, "expectedValue")) throw new TypeError("Invalid state guard.");
+          return { ...(selected.namespace === undefined ? {} : { namespace: selected.namespace }), stateKey: selected.stateKey,
+            expectedValue: snapshotJsonValue(selected.expectedValue, "state guard value", budget) };
+        });
+        const params = {
+          companyId: invocationCompanyId, sourceId, folderKey: input.folderKey, branch: input.branch,
+          expectedCommit: input.expectedCommit, expectedTree: input.expectedTree,
+          ...(input.namespace === undefined ? {} : { namespace: input.namespace }), stateKey: input.stateKey,
+          expected: normalizedExpected, value: snapshotJsonValue(input.value, "state value", budget), guards,
+        };
+        if (new TextEncoder().encode(JSON.stringify(params)).byteLength > STATE_COMPARE_AND_SET_MAX_BYTES) {
+          throw new TypeError("SPS Platform guarded Git ref CAS payload must be at most 262144 UTF-8 bytes.");
+        }
+        const result = optionalPlainDataRecord(await callHost("state.guardedGitRefCompareAndSetV1", params), "guarded Git ref CAS result",
+          ["status", "proof", "reason"]);
+        if (result.status === "committed") {
+          const proof = exactPlainDataRecord(result.proof, "guarded Git ref CAS proof", ["sourceId", "folderKey", "branch", "commitSha", "treeSha"]);
+          if (proof.sourceId !== sourceId || proof.folderKey !== input.folderKey || proof.branch !== input.branch
+            || proof.commitSha !== input.expectedCommit || proof.treeSha !== input.expectedTree) throw new TypeError("SPS Host returned mismatched Git ref pins.");
+          return { status: "committed", proof: { sourceId, folderKey: input.folderKey, branch: input.branch,
+            commitSha: input.expectedCommit, treeSha: input.expectedTree } };
+        }
+        const reasons = {
+          conflict: ["git-pin-changed", "source-or-grant-changed", "database-guard", "authorization-changed"],
+          unsupported: ["git-ref-lock-unavailable", "database-guard-unavailable"],
+          unknown: ["invocation-not-current", "source-unavailable", "git-state-unavailable", "cancelled", "timeout", "cleanup-unconfirmed", "database-commit-uncertain"],
+        };
+        if (!Object.hasOwn(reasons, result.status) || !reasons[result.status].includes(result.reason)) {
+          throw new TypeError("SPS Host returned an invalid guarded Git ref CAS result.");
+        }
+        return { status: result.status, reason: result.reason };
       },
       delete(key) { return callHost("state.delete", validateStateKey(key)); },
     }),

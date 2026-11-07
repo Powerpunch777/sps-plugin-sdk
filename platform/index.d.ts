@@ -36,6 +36,18 @@ export interface SpsPlatformStateClient {
    * Host rejection is propagated; this method is never emulated with get/set.
    */
   compareAndSet?(input: SpsStateKey, expected: { exists: false } | { exists: true; value: JsonValue }, value: JsonValue): Promise<{ swapped: boolean }>;
+  /** Holds a current authorized Workspace Git ref while the guarded state CAS runs in Core. */
+  guardedGitRefCompareAndSetV1?(input: {
+    scopeKind: "company"; scopeId: string; namespace?: string; stateKey: string;
+    sourceId: string; folderKey: string; branch: string; expectedCommit: string; expectedTree: string;
+    expected: { exists: false } | { exists: true; value: JsonValue }; value: JsonValue;
+    guards: Array<{ namespace?: string; stateKey: string; expectedValue: JsonValue }>;
+  }): Promise<
+    | { status: "committed"; proof: { sourceId: string; folderKey: string; branch: string; commitSha: string; treeSha: string } }
+    | { status: "conflict"; reason: "git-pin-changed" | "source-or-grant-changed" | "database-guard" | "authorization-changed" }
+    | { status: "unsupported"; reason: "git-ref-lock-unavailable" | "database-guard-unavailable" }
+    | { status: "unknown"; reason: "invocation-not-current" | "source-unavailable" | "git-state-unavailable" | "cancelled" | "timeout" | "cleanup-unconfirmed" | "database-commit-uncertain" }
+  >;
   delete(input: SpsStateKey): Promise<void>;
 }
 export interface SpsAgentSessionRunResult {
