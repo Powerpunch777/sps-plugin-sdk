@@ -168,6 +168,8 @@ export interface PluginJobContext {
   scheduledAt: string;
   /** Absent for Host-scoped jobs. */
   companyId?: string;
+  /** Persisted Host event identifier; absent on legacy event jobs. */
+  eventId?: string;
   /** Present only for a persisted Workspace event job; payload is Host-sanitized. */
   event?: { eventType: string; payload: JsonValue };
 }

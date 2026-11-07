@@ -779,12 +779,17 @@ export function runSpsWorker(plugin, options = {}) {
       || new TextEncoder().encode(JSON.stringify(event.payload)).byteLength > WORKSPACE_JOB_EVENT_MAX_BYTES)) {
       throw new TypeError("Invalid runJob event context.");
     }
+    if (rawJob.eventId !== undefined && (typeof rawJob.eventId !== "string" || !rawJob.eventId.trim()
+      || rawJob.eventId.length > 256 || /[\u0000-\u001f\u007f]/u.test(rawJob.eventId))) {
+      throw new TypeError("Invalid runJob event identifier.");
+    }
     const job = snapshotJsonValue({
       jobKey: rawJob.jobKey,
       ...(rawJob.runId === undefined ? {} : { runId: rawJob.runId }),
       ...(rawJob.trigger === undefined ? {} : { trigger: rawJob.trigger }),
       ...(rawJob.scheduledAt === undefined ? {} : { scheduledAt: rawJob.scheduledAt }),
       ...(rawJob.companyId === undefined ? {} : { companyId: rawJob.companyId }),
+      ...(rawJob.eventId === undefined ? {} : { eventId: rawJob.eventId }),
       ...(rawJob.event === undefined ? {} : { event: { eventType: event.eventType, payload: event.payload } }),
     }, "job context", { nodes: 0 });
     if (typeof job.runId !== "string" || job.trigger !== undefined && !["schedule", "manual", "retry", "event"].includes(job.trigger)

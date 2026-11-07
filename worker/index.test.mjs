@@ -82,7 +82,7 @@ test("event job context forwards only the bounded sanitized event contract", asy
   } } }) + "\n");
   await eventually(() => lines.length === 2);
   assert.deepEqual(JSON.parse(JSON.stringify(received)), [{ jobKey: "consume", runId: "run-1", trigger: "event",
-    scheduledAt: "2026-11-07T00:00:00.000Z", companyId: "company-1",
+    scheduledAt: "2026-11-07T00:00:00.000Z", companyId: "company-1", eventId: "internal-event-id",
     event: { eventType: "sps.protected-test.terminal", payload: { status: "completed", runId: "qa-1" } } }]);
   assert.deepEqual(lines[1], { jsonrpc: "2.0", id: 2, result: 1 });
   input.write(JSON.stringify({ jsonrpc: "2.0", id: 3, method: "runJob", params: { job: {
@@ -92,6 +92,14 @@ test("event job context forwards only the bounded sanitized event contract", asy
   await eventually(() => lines.length === 3);
   assert.ok(lines[2].error);
   assert.equal(received.length, 1);
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 4, method: "runJob", params: { job: {
+    jobKey: "consume", runId: "run-3", trigger: "event", scheduledAt: "2026-11-07T00:00:00.000Z",
+    companyId: "company-1",
+  } } }) + "\n");
+  await eventually(() => lines.length === 4);
+  assert.deepEqual(JSON.parse(JSON.stringify(received[1])), { jobKey: "consume", runId: "run-3", trigger: "event",
+    scheduledAt: "2026-11-07T00:00:00.000Z", companyId: "company-1" });
+  assert.deepEqual(lines[3], { jsonrpc: "2.0", id: 4, result: 2 });
   input.end();
   await worker.closed;
 });
