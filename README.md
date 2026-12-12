@@ -1,5 +1,7 @@
 # SPS Plugin SDK
 
+> The public Plugin SDK is part of the first Core release contract. The SDK validates and packages plugins, and the Host controls installation and Workspace activation. SDK preview fixtures are authoring tools. In-product Plugin Preview and internal Plugin Builder are deferred.
+
 SPS is Redon's local-first Desktop workspace for teams building projects with AI and other tools. The SPS Plugin SDK is the public developer toolkit for extending those workspaces with project-specific interfaces, tools, data, and workflows.
 
 The current published SDK release is `0.11.0`; Node.js `22` or later is required. Product compatibility is determined by the Core and SDK revisions pinned together in a Desktop candidate, not by the SDK package version alone.
